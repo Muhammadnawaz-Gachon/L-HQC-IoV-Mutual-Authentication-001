@@ -1,0 +1,473 @@
+role vehicle1(
+    V1,R1,TR,V2                 : agent,
+    PIDV1,IDR1,PIDV2            : text,
+    PKV1,PKR1,PKTR,PKV2         : public_key,
+    Kreg                        : symmetric_key,
+    H,HKDF                      : hash_func,
+    SecKHQC,SecSKVR             : protocol_id,
+    SecN5,SecN7                 : protocol_id,
+    VRAuth,RVAuth               : protocol_id,
+    VTRAuth,TRVAuth             : protocol_id,
+    V1V2Auth,V2V1Auth           : protocol_id,
+    SND,RCV                     : channel(dy)
+)
+played_by V1
+def=
+
+  local
+    State                       : nat,
+    N1,T1,N2,T2                 : text,
+    KHQC,SKVR                   : text,
+    N5,T5,N6,N7                 : text
+
+  init
+    State := 0
+
+  transition
+
+  % Preliminary: receive TR-issued certificates (own and RSU1's), as
+  % given/required ahead of Algorithm 1 in the paper
+  1. State = 0
+     /\ RCV(
+          {IDR1.PKR1}_inv(PKTR).
+          {PIDV1.PKV1}_inv(PKTR)
+        )
+     =|>
+     State' := 1
+
+  % Algorithm 1 (M1): vehicle authentication
+  2. State = 1
+     /\ RCV(start)
+     =|>
+     State' := 2
+     /\ N1' := new()
+     /\ T1' := new()
+     /\ SND(
+          PIDV1.N1'.T1'.
+          H(Kreg.PIDV1.N1'.T1')
+        )
+     /\ witness(V1,R1,VRAuth,H(PIDV1.N1'.T1'))
+
+  % Algorithm 1 (M2): RSU authentication via TR-issued certificate,
+  % immediately followed by Algorithm 2 (M3): HQC encapsulation under
+  % RSU1's verified public key, bound to the same (N1,T1,N2,T2)
+  3. State = 2
+     /\ RCV(
+          IDR1.PKR1.N2'.T2'.
+          {IDR1.PKR1}_inv(PKTR)
+        )
+     =|>
+     State' := 3
+     /\ KHQC' := new()
+     /\ SND(
+          {KHQC'.PIDV1.IDR1.N1.N2'.T1.T2'}_PKR1.
+          H(
+            HKDF(KHQC'.PIDV1.IDR1.N1.N2'.T1.T2').
+            PIDV1.IDR1.N1.N2'.
+            {KHQC'.PIDV1.IDR1.N1.N2'.T1.T2'}_PKR1
+           )
+        )
+     /\ secret(KHQC',SecKHQC,{V1,R1})
+
+  % Algorithm 2 (M4): RSU1's key-confirmation MAC, session key accepted
+  4. State = 3
+     /\ RCV(
+          H(
+            HKDF(KHQC.PIDV1.IDR1.N1.N2.T1.T2).
+            IDR1.PIDV1.N2.N1
+           )
+        )
+     =|>
+     State' := 4
+     /\ SKVR' := HKDF(KHQC.PIDV1.IDR1.N1.N2.T1.T2)
+     /\ secret(SKVR',SecSKVR,{V1,R1})
+     /\ request(V1,R1,RVAuth,H(PIDV1.IDR1.N1.N2))
+
+  % Algorithm 3 (M5): request to TR_VH, relayed through RSU1,
+  % protected by the just-established session key K_VR
+  5. State = 4
+     /\ RCV(start)
+     =|>
+     State' := 5
+     /\ N5' := new()
+     /\ T5' := new()
+     /\ SND(
+          {{PIDV1.PKV1.N5'.PIDV2.T5'}_PKTR}_SKVR
+        )
+     /\ secret(N5',SecN5,{V1,TR})
+     /\ witness(V1,TR,VTRAuth,H(PIDV1.PKV1.N5'.PIDV2.T5'))
+
+  % Algorithm 3 (M6): TR's signed reply, sent directly to V1
+  6. State = 5
+     /\ RCV(
+          {PKTR.PKV2'.N5.T5}_inv(PKTR)
+        )
+     =|>
+     State' := 6
+     /\ request(V1,TR,TRVAuth,H(PIDV1.PKV1.N5.PIDV2.T5))
+
+  % Algorithm 3 (M7): direct vehicle-to-vehicle handshake, start
+  7. State = 6
+     /\ RCV(start)
+     =|>
+     State' := 7
+     /\ N6' := new()
+     /\ SND(
+          {PIDV1.N6'}_PKV2.
+          {PIDV1.PKV1}_inv(PKTR)
+        )
+     /\ witness(V1,V2,V1V2Auth,H(PIDV1.N6'))
+
+  % Algorithm 3 (M8): V2 echoes N6 and contributes fresh N7; mutual trust
+  8. State = 7
+     /\ RCV(
+          {N6.N7'}_PKV1
+        )
+     =|>
+     State' := 8
+     /\ secret(N7',SecN7,{V1,V2})
+     /\ request(V1,V2,V2V1Auth,H(N6.N7'))
+
+end role
+
+
+
+role roadside(
+    V1,R1,TR,V2                 : agent,
+    PIDV1,IDR1                  : text,
+    PKV1,PKR1,PKTR              : public_key,
+    Kreg                        : symmetric_key,
+    H,HKDF                      : hash_func,
+    SecKHQC,SecSKVR             : protocol_id,
+    VRAuth,RVAuth               : protocol_id,
+    SND,RCV                     : channel(dy)
+)
+played_by R1
+def=
+
+  local
+    State                       : nat,
+    N1,T1,N2,T2                 : text,
+    KHQC,SKVR                   : text,
+    Relay                       : text
+
+  init
+    State := 0
+
+  transition
+
+  % Preliminary: receive the same TR-issued certificates (RSU1's own,
+  % and V1's, so RSU1 can relay without needing to parse M5's contents)
+  1. State = 0
+     /\ RCV(
+          {IDR1.PKR1}_inv(PKTR).
+          {PIDV1.PKV1}_inv(PKTR)
+        )
+     =|>
+     State' := 1
+
+  % Algorithm 1 (M1 in, M2 out)
+  2. State = 1
+     /\ RCV(
+          PIDV1.N1'.T1'.
+          H(Kreg.PIDV1.N1'.T1')
+        )
+     =|>
+     State' := 2
+     /\ N2' := new()
+     /\ T2' := new()
+     /\ SND(
+          IDR1.PKR1.N2'.T2'.
+          {IDR1.PKR1}_inv(PKTR)
+        )
+     /\ request(R1,V1,VRAuth,H(PIDV1.N1'.T1'))
+     /\ witness(R1,V1,RVAuth,H(PIDV1.IDR1.N1'.N2'))
+
+  % Algorithm 2 (M3 in, M4 out): decapsulate, verify, confirm
+  3. State = 2
+     /\ RCV(
+          {KHQC'.PIDV1.IDR1.N1.N2.T1.T2}_PKR1.
+          H(
+            HKDF(KHQC'.PIDV1.IDR1.N1.N2.T1.T2).
+            PIDV1.IDR1.N1.N2.
+            {KHQC'.PIDV1.IDR1.N1.N2.T1.T2}_PKR1
+           )
+        )
+     =|>
+     State' := 3
+     /\ SKVR' := HKDF(KHQC'.PIDV1.IDR1.N1.N2.T1.T2)
+     /\ SND(
+          H(
+            SKVR'.IDR1.PIDV1.N2.N1
+           )
+        )
+     /\ secret(KHQC',SecKHQC,{V1,R1})
+     /\ secret(SKVR',SecSKVR,{V1,R1})
+
+  % Algorithm 3 (M5 relay): strip the K_VR transport wrap and forward
+  % the still TR-encrypted, opaque payload on to TR_VH
+  4. State = 3
+     /\ RCV(
+          {Relay'}_SKVR
+        )
+     =|>
+     State' := 4
+     /\ SND(Relay')
+
+end role
+
+
+
+role trustroot(
+    V1,R1,TR,V2                 : agent,
+    PIDV1,IDR1,PIDV2            : text,
+    PKV1,PKR1,PKTR,PKV2         : public_key,
+    H                           : hash_func,
+    SecN5                       : protocol_id,
+    VTRAuth,TRVAuth             : protocol_id,
+    SND,RCV                     : channel(dy)
+)
+played_by TR
+def=
+
+  local
+    State                       : nat,
+    N5,T5                       : text
+
+  init
+    State := 0
+
+  transition
+
+  % Preliminary: TR issues (broadcasts) the certificates for RSU1 and
+  % V1 that Algorithm 1 lists as already-given (\Require) credentials
+  1. State = 0
+     /\ RCV(start)
+     =|>
+     State' := 1
+     /\ SND(
+          {IDR1.PKR1}_inv(PKTR).
+          {PIDV1.PKV1}_inv(PKTR)
+        )
+
+  % Algorithm 3 (M5 in, M6 out): decrypt request, check freshness/
+  % registration (abstracted as pattern match on the registered
+  % identities), sign the introduction for V1
+  2. State = 1
+     /\ RCV(
+          {PIDV1.PKV1.N5'.PIDV2.T5'}_PKTR
+        )
+     =|>
+     State' := 2
+     /\ request(TR,V1,VTRAuth,H(PIDV1.PKV1.N5'.PIDV2.T5'))
+     /\ secret(N5',SecN5,{V1,TR})
+     /\ SND(
+          {PKTR.PKV2.N5'.T5'}_inv(PKTR)
+        )
+     /\ witness(TR,V1,TRVAuth,H(PIDV1.PKV1.N5'.PIDV2.T5'))
+
+end role
+
+
+
+role vehicle2(
+    V1,V2,TR                    : agent,
+    PIDV1,PIDV2                 : text,
+    PKV1,PKV2,PKTR              : public_key,
+    H                           : hash_func,
+    SecN7                       : protocol_id,
+    V1V2Auth,V2V1Auth           : protocol_id,
+    SND,RCV                     : channel(dy)
+)
+played_by V2
+def=
+
+  local
+    State                       : nat,
+    N6,N7                       : text
+
+  init
+    State := 0
+
+  transition
+
+  % Algorithm 3 (M7 in, M8 out): verify V1's TR-issued certificate,
+  % echo N6, contribute fresh N7
+  1. State = 0
+     /\ RCV(
+          {PIDV1.N6'}_PKV2.
+          {PIDV1.PKV1}_inv(PKTR)
+        )
+     =|>
+     State' := 1
+     /\ N7' := new()
+     /\ SND(
+          {N6'.N7'}_PKV1
+        )
+     /\ request(V2,V1,V1V2Auth,H(PIDV1.N6'))
+     /\ witness(V2,V1,V2V1Auth,H(N6'.N7'))
+
+end role
+
+
+
+role session(
+    V1,R1,TR,V2                 : agent,
+    PIDV1,IDR1,PIDV2            : text,
+    PKV1,PKR1,PKTR,PKV2         : public_key,
+    Kreg                        : symmetric_key,
+    H,HKDF                      : hash_func,
+    SecKHQC,SecSKVR             : protocol_id,
+    SecN5,SecN7                 : protocol_id,
+    VRAuth,RVAuth               : protocol_id,
+    VTRAuth,TRVAuth             : protocol_id,
+    V1V2Auth,V2V1Auth           : protocol_id
+)
+def=
+
+  local
+    S1,RR1,S2,RR2,S3,RR3,S4,RR4 : channel(dy)
+
+  composition
+
+       vehicle1(
+         V1,R1,TR,V2,PIDV1,IDR1,PIDV2,
+         PKV1,PKR1,PKTR,PKV2,
+         Kreg,H,HKDF,
+         SecKHQC,SecSKVR,
+         SecN5,SecN7,
+         VRAuth,RVAuth,
+         VTRAuth,TRVAuth,
+         V1V2Auth,V2V1Auth,
+         S1,RR1
+       )
+
+    /\ roadside(
+         V1,R1,TR,V2,PIDV1,IDR1,
+         PKV1,PKR1,PKTR,
+         Kreg,H,HKDF,
+         SecKHQC,SecSKVR,
+         VRAuth,RVAuth,
+         S2,RR2
+       )
+
+    /\ trustroot(
+         V1,R1,TR,V2,PIDV1,IDR1,PIDV2,
+         PKV1,PKR1,PKTR,PKV2,
+         H,
+         SecN5,
+         VTRAuth,TRVAuth,
+         S3,RR3
+       )
+
+    /\ vehicle2(
+         V1,V2,TR,PIDV1,PIDV2,
+         PKV1,PKV2,PKTR,
+         H,
+         SecN7,
+         V1V2Auth,V2V1Auth,
+         S4,RR4
+       )
+
+end role
+
+
+
+role environment()
+def=
+
+  const
+    v1,r1,tr,v2,i                : agent,
+    pidv1,pidv2,idr1,pid_i       : text,
+
+    pkv1,pkv2,pkr1,pktr,pk_i     : public_key,
+
+    kreg,kreg_i                  : symmetric_key,
+
+    h,hkdf                       : hash_func,
+
+    sec_khqc,sec_skvr            : protocol_id,
+    sec_n5,sec_n7                : protocol_id,
+    v_r_auth,r_v_auth            : protocol_id,
+    v_tr_auth,tr_v_auth          : protocol_id,
+    v1v2_auth,v2v1_auth          : protocol_id,
+
+    % second (insider) session: the intruder, legitimately registered
+    % with RSU1 and TR under its own identity/key pid_i, pk_i, kreg_i,
+    % plays the V1 slot, so every goal predicate it triggers carries a
+    % full (role,parameter) tuple distinct from session 1's -- this is
+    % both the standard "dishonest-but-registered insider" test and the
+    % fix for the duplicate-session goal-dropping warning
+    sec_khqc_2,sec_skvr_2        : protocol_id,
+    sec_n5_2,sec_n7_2            : protocol_id,
+    v_r_auth_2,r_v_auth_2        : protocol_id,
+    v_tr_auth_2,tr_v_auth_2      : protocol_id,
+    v1v2_auth_2,v2v1_auth_2      : protocol_id
+
+  intruder_knowledge = {
+    v1,r1,tr,v2,i,
+    pidv1,pidv2,idr1,pid_i,
+    pkv1,pkv2,pkr1,pktr,pk_i,
+    h,hkdf
+  }
+
+  composition
+  % Session 1: fully honest run
+  session(
+         v1,r1,tr,v2,pidv1,idr1,pidv2,
+         pkv1,pkr1,pktr,pkv2,
+         kreg,h,hkdf,
+         sec_khqc,sec_skvr,
+         sec_n5,sec_n7,
+         v_r_auth,r_v_auth,
+         v_tr_auth,tr_v_auth,
+         v1v2_auth,v2v1_auth
+       )
+  % Session 2: the intruder, registered as its own vehicle (pid_i/pk_i/
+  % kreg_i), runs the identical protocol in the V1 slot against the
+  % same honest RSU1, TR_VH and V2
+  /\ session(
+         i,r1,tr,v2,pid_i,idr1,pidv2,
+         pk_i,pkr1,pktr,pkv2,
+         kreg_i,h,hkdf,
+         sec_khqc_2,sec_skvr_2,
+         sec_n5_2,sec_n7_2,
+         v_r_auth_2,r_v_auth_2,
+         v_tr_auth_2,tr_v_auth_2,
+         v1v2_auth_2,v2v1_auth_2
+       )
+end role
+
+
+
+goal
+
+  secrecy_of sec_khqc
+  secrecy_of sec_skvr
+  secrecy_of sec_n5
+  secrecy_of sec_n7
+
+  authentication_on v_r_auth
+  authentication_on r_v_auth
+  authentication_on v_tr_auth
+  authentication_on tr_v_auth
+  authentication_on v1v2_auth
+  authentication_on v2v1_auth
+
+  secrecy_of sec_khqc_2
+  secrecy_of sec_skvr_2
+  secrecy_of sec_n5_2
+  secrecy_of sec_n7_2
+
+  authentication_on v_r_auth_2
+  authentication_on r_v_auth_2
+  authentication_on v_tr_auth_2
+  authentication_on tr_v_auth_2
+  authentication_on v1v2_auth_2
+  authentication_on v2v1_auth_2
+
+end goal
+
+
+
+environment()

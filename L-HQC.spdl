@@ -1,0 +1,196 @@
+/*
+ * L-HQC.spdl -- Scyther model of the same protocol verified in L-HQC.hlpsl
+ * (AVISPA/HLPSL), built from the three algorithms:
+ *   Alg.1  Mutual authentication V1<->RSU1                (M1, M2)
+ *   Alg.2  HQC key establishment and key confirmation     (M3, M4)
+ *   Alg.3  TR_VH-assisted trust establishment V1<->V2     (M5-M8)
+ *
+ * Roles: V1 (vehicle), R1 (RSU1), TR (trust root / TR_VH), V2 (vehicle2)
+ *
+ * Crypto conventions (standard Scyther idiom, mirroring L-HQC.hlpsl):
+ *   pk(A)      long-term public key of agent A (known to all)
+ *   sk(A)      A's long-term private key (secret); {M}sk(A) = A's
+ *              signature on M, opened by anyone who applies pk(A)
+ *   k(A,B)     long-term symmetric key pre-shared between A and B only
+ *              (Scyther keeps it secret to exactly A,B) -- models Kreg
+ *   H(...)     generic one-way hash, used for the MAC/confirmation
+ *              tags exactly as H(.) is used in the algorithms
+ *   HKDF(...)  the session-key derivation function from Algorithm 2
+ *   {M}K       symmetric encryption of M under term K, where K may be
+ *              a freshly HKDF-derived key both sides compute locally
+ *
+ * Agent names double as the PID/ID identifiers used in the algorithms
+ * (PID_V1 = V1, ID_R1 = R1, PID_V2 = V2) -- Scyther's own role/agent
+ * names already serve that purpose, so no separate identity constants
+ * are needed the way HLPSL required PIDV1/IDR1/PIDV2.
+ *
+ * The TR-issued certificates that Algorithm 1 lists as already-given
+ * (\Require Cert_R1) are modelled as TR issuing them to V1 and R1 at
+ * the start of each role's run (messages 1-2), exactly matching the
+ * "preliminary" step in L-HQC.hlpsl.
+ *
+ * Scyther does not need a hand-written duplicate "second session" the
+ * way AVISPA/HLPSL did to test intruder impersonation: its default
+ * unbounded-session search already tries the adversary in every role
+ * and under agent compromise, driven entirely by the claims below.
+ */
+
+usertype Ticket;
+hashfunction H, HKDF;
+
+const pk: Function;
+secret sk: Function;
+inversekeys (pk,sk);
+
+const k: Function;
+inversekeys (k,k);
+
+protocol LHQC(V1,R1,TR,V2)
+{
+  role V1
+  {
+    fresh N1,T1 : Nonce;   /* Alg.1 M1 */
+    fresh KHQC  : Nonce;   /* Alg.2 M3 -- fresh HQC-encapsulated seed */
+    fresh N5,T5 : Nonce;   /* Alg.3 M5 */
+    fresh N6    : Nonce;   /* Alg.3 M7 */
+    var   N2,T2 : Nonce;   /* Alg.1 M2, learned from R1 */
+    var   N7    : Nonce;   /* Alg.3 M8, learned from V2 */
+
+    /* Preliminary: TR issues V1's own certificate and RSU1's certificate */
+    recv_1(TR,V1, {R1,pk(R1)}sk(TR), {V1,pk(V1)}sk(TR) );
+
+    /* Algorithm 1, M1 */
+    send_3(V1,R1, V1,N1,T1, H(k(V1,R1),V1,N1,T1) );
+
+    /* Algorithm 1, M2 (RSU1 authenticated via its TR-issued certificate) */
+    recv_4(R1,V1, R1,pk(R1),N2,T2, {R1,pk(R1)}sk(TR) );
+
+    /* Algorithm 2, M3 (HQC encapsulation under RSU1's verified key, */
+    /* bound to the same N1,T1,N2,T2 from Algorithm 1). The seed is */
+    /* now SIGNED by V1 (sk(V1)) before being encrypted under R1's */
+    /* public key, so R1 can verify the seed really originated from */
+    /* V1 and not from anyone who merely knows pk(V1)/pk(R1) and the */
+    /* clear-text nonces broadcast in M1/M2. */
+    send_5(V1,R1,
+        { {KHQC,R1,N1,N2,T1,T2}sk(V1) }pk(R1),
+        H( HKDF(KHQC,V1,R1,N1,N2,T1,T2), V1,R1,N1,N2,
+           { {KHQC,R1,N1,N2,T1,T2}sk(V1) }pk(R1) )
+    );
+
+    /* Algorithm 2, M4 (RSU1's key-confirmation MAC) */
+    recv_6(R1,V1, H( HKDF(KHQC,V1,R1,N1,N2,T1,T2), R1,V1,N2,N1 ) );
+
+    /* Algorithm 3, M5 -- request to TR, relayed via RSU1, protected */
+    /* by the session key K_VR = HKDF(...) just established in Alg.2. */
+    /* The request is now SIGNED by V1 before being encrypted under */
+    /* TR's public key, so TR can verify it really originated from V1 */
+    /* and not from anyone who merely knows pk(V1)/pk(TR) (this closes */
+    /* the forgery Scyther found: previously {V1,pk(V1),N5,V2,T5}pk(TR) */
+    /* was plain public-key encryption, which anyone can construct). */
+    send_7(V1,R1,
+        { { {V1,N5,V2,T5}sk(V1) }pk(TR) }HKDF(KHQC,V1,R1,N1,N2,T1,T2)
+    );
+
+    /* Algorithm 3, M6 -- TR's signed reply, sent directly to V1 */
+    recv_9(TR,V1, {pk(TR),pk(V2),N5,T5}sk(TR) );
+
+    /* Algorithm 3, M7 -- direct vehicle-to-vehicle handshake, start. */
+    /* N6 is now SIGNED by V1 before being encrypted under V2's public */
+    /* key, so V2 can verify it really originated from V1 rather than */
+    /* from anyone who merely knows pk(V1)/pk(V2) and replays TR's */
+    /* (publicly broadcast) certificate for V1. */
+    send_10(V1,V2, { {V1,N6}sk(V1) }pk(V2), {V1,pk(V1)}sk(TR) );
+
+    /* Algorithm 3, M8 -- V2 echoes N6, contributes fresh N7 */
+    recv_11(V2,V1, {N6,N7}pk(V1) );
+
+    claim_V1x1(V1, Secret, KHQC);
+    claim_V1x2(V1, Secret, HKDF(KHQC,V1,R1,N1,N2,T1,T2));
+    claim_V1x3(V1, Secret, N5);
+    claim_V1x4(V1, Secret, N7);
+    claim_V1x5(V1, Nisynch);
+    claim_V1x6(V1, Niagree);
+    claim_V1x7(V1, Alive);
+    claim_V1x8(V1, Weakagree);
+  }
+
+  role R1
+  {
+    fresh N2,T2  : Nonce;    /* Alg.1 M2 */
+    var   N1,T1  : Nonce;    /* Alg.1 M1, learned from V1 */
+    var   KHQC   : Nonce;    /* Alg.2 M3, recovered by decapsulation */
+    var   Relay  : Ticket;   /* Alg.3 M5 -- opaque TR-encrypted payload */
+                              /* RSU1 only transports, never opens */
+
+    /* Preliminary: TR issues RSU1's own certificate (and V1's, carried */
+    /* the same way the broadcast is modelled for V1) */
+    recv_2(TR,R1, {R1,pk(R1)}sk(TR), {V1,pk(V1)}sk(TR) );
+
+    /* Algorithm 1, M1 */
+    recv_3(V1,R1, V1,N1,T1, H(k(V1,R1),V1,N1,T1) );
+
+    /* Algorithm 1, M2 */
+    send_4(R1,V1, R1,pk(R1),N2,T2, {R1,pk(R1)}sk(TR) );
+
+    /* Algorithm 2, M3 -- decapsulate and verify the key-confirmation MAC */
+    recv_5(V1,R1,
+        { {KHQC,R1,N1,N2,T1,T2}sk(V1) }pk(R1),
+        H( HKDF(KHQC,V1,R1,N1,N2,T1,T2), V1,R1,N1,N2,
+           { {KHQC,R1,N1,N2,T1,T2}sk(V1) }pk(R1) )
+    );
+
+    /* Algorithm 2, M4 -- RSU1's key-confirmation MAC */
+    send_6(R1,V1, H( HKDF(KHQC,V1,R1,N1,N2,T1,T2), R1,V1,N2,N1 ) );
+
+    /* Algorithm 3, M5 -- strip the K_VR transport wrap and forward the */
+    /* still TR-encrypted, opaque payload on to TR, unopened */
+    recv_7(V1,R1, {Relay}HKDF(KHQC,V1,R1,N1,N2,T1,T2) );
+    send_8(R1,TR, Relay);
+
+    claim_R1x1(R1, Secret, KHQC);
+    claim_R1x2(R1, Secret, HKDF(KHQC,V1,R1,N1,N2,T1,T2));
+    claim_R1x3(R1, Nisynch);
+    claim_R1x4(R1, Niagree);
+    claim_R1x5(R1, Alive);
+    claim_R1x6(R1, Weakagree);
+  }
+
+  role TR
+  {
+    var N5,T5 : Nonce;   /* Alg.3 M5, learned from V1 (via RSU1 relay) */
+
+    /* Preliminary: issue the certificates Algorithm 1 requires as given */
+    send_1(TR,V1, {R1,pk(R1)}sk(TR), {V1,pk(V1)}sk(TR) );
+    send_2(TR,R1, {R1,pk(R1)}sk(TR), {V1,pk(V1)}sk(TR) );
+
+    /* Algorithm 3, M5 -- the relayed request, forwarded unopened by RSU1 */
+    recv_8(R1,TR, { {V1,N5,V2,T5}sk(V1) }pk(TR) );
+
+    /* Algorithm 3, M6 -- signed introduction, sent directly to V1 */
+    send_9(TR,V1, {pk(TR),pk(V2),N5,T5}sk(TR) );
+
+    claim_TRx1(TR, Secret, N5);
+    claim_TRx2(TR, Nisynch);
+    claim_TRx3(TR, Niagree);
+    claim_TRx4(TR, Alive);
+    claim_TRx5(TR, Weakagree);
+  }
+
+  role V2
+  {
+    fresh N7 : Nonce;   /* Alg.3 M8 */
+    var   N6 : Nonce;   /* Alg.3 M7, learned from V1 */
+
+    /* Algorithm 3, M7 -- verify V1's TR-issued certificate */
+    recv_10(V1,V2, { {V1,N6}sk(V1) }pk(V2), {V1,pk(V1)}sk(TR) );
+
+    /* Algorithm 3, M8 -- echo N6, contribute fresh N7 */
+    send_11(V2,V1, {N6,N7}pk(V1) );
+
+    claim_V2x1(V2, Secret, N7);
+    claim_V2x2(V2, Nisynch);
+    claim_V2x3(V2, Niagree);
+    claim_V2x4(V2, Alive);
+    claim_V2x5(V2, Weakagree);
+  }
+}
